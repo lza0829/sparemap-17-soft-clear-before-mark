@@ -20,13 +20,15 @@ class ReadIn(BaseModel):
 @router.post("/读写/写入")
 def host_write(body: WriteIn):
     with db() as conn:
-        return write_lba(conn, body.lba, body.payload, cut=False)
+        return write_lba(conn, body.lba, body.payload, cut=False, enforce_gate=True)
 
 
 @router.post("/读写/半截")
 def host_cut(body: WriteIn):
     with db() as conn:
-        return write_lba(conn, body.lba, body.payload, cut=True)
+        # 半截是造「错位/空」水位的专用入口，本身不经过核读拒写闸；
+        # 水位造成后再用「写入」入口提交核红写，才接受听法裁决。
+        return write_lba(conn, body.lba, body.payload, cut=True, enforce_gate=False)
 
 
 @router.post("/读写/读出")

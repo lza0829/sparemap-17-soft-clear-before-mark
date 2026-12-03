@@ -99,5 +99,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
           scrub TEXT NOT NULL,
           wear_limit INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS listen_policy (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          mode TEXT NOT NULL DEFAULT '旁证',
+          updated_at TEXT NOT NULL
+        );
         """
     )

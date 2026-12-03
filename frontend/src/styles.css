@@ -81,3 +81,5 @@ button.ghost { background: transparent; color: var(--brass); border: 1px solid v
   padding: 14px 16px; max-width: 520px;
 }
 .tag { margin-left: 8px; padding: 2px 6px; border-radius: 6px; background: #2a3344; }
+.mode-label { color: var(--brass); margin-left: 12px; font-size: 14px; }
+button.listen-on { background: var(--brass); color: #1b1208; border: 1px solid var(--brass); font-weight: 700; }

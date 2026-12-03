@@ -1,5 +1,6 @@
 from __future__ import annotations
 from app.db import connect, init_schema
+from app.services.common import now_iso
 
 
 def _fill_media(conn, name: str, data_count: int, spare_count: int, active: str, seeded_bad: int | None) -> int:
@@ -47,6 +48,10 @@ def seed_if_empty() -> None:
     conn = connect()
     try:
         init_schema(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO listen_policy(id, mode, updated_at) VALUES (1, '旁证', ?)",
+            (now_iso(),),
+        )
         count = conn.execute("SELECT COUNT(*) AS n FROM media").fetchone()["n"]
         if count:
             conn.commit()

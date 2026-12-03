@@ -3,6 +3,12 @@ from fastapi import HTTPException
 from app.services.common import now_iso, row_dict
 
 
+LISTEN_MODES = ("旁证", "拒绝")
+RED_VERDICTS = ("失败", "未就绪")
+# 核读页「刷新投影」落账时使用的显式判定标记
+VERDICT_TAG = "核读="
+
+
 def rules_one(conn):
     row = conn.execute("SELECT * FROM block_rules ORDER BY id LIMIT 1").fetchone()
     if row is None:
@@ -109,6 +115,141 @@ def _proj(conn, media_id: int, kind: str, ref_id, projection: str) -> None:
     )
 
 
+def verdict_of(align: str, payload: str, kind: str | None) -> str:
+    """核读裁决口径：映射对齐、字节非空、物理块可用，才算通过（绿）。
+
+    错位（半截水位）或字节空 => 未就绪；映射对齐且有字节但物理块已坏 => 失败（红）。
+    这里只做只读判定，不改任何盘面/映射。
+    """
+    if align != "对齐":
+        return "未就绪"
+    if not payload:
+        return "未就绪"
+    if kind == "已坏":
+        return "失败"
+    return "通过"
+
+
+def classify_projection_text(text: str | None) -> str:
+    """从已落账的核读投影文案反推判定：通过 / 失败 / 未就绪 / 未知。
+
+    优先认刷新路径写入的显式标记 ``〔核读=X〕``；兼容旧文案与读回行的裸判定词。
+    """
+    if not text:
+        return "未知"
+    marker = f"〔{VERDICT_TAG}"
+    if marker in text:
+        head = text.split(marker, 1)[1]
+        verdict = head.split("〕", 1)[0].strip()
+        if verdict in ("通过", "失败", "未就绪"):
+            return verdict
+    stripped = text.strip()
+    if stripped in ("通过", "失败", "未就绪"):
+        return stripped
+    if "失败" in text:
+        return "失败"
+    if "未就绪" in text or "错位" in text:
+        return "未就绪"
+    tail = text.split("·")[-1].strip() if "·" in text else ""
+    if tail == "空" or text.endswith("空"):
+        return "未就绪"
+    return "未知"
+
+
+def get_listen_mode(conn) -> str:
+    row = conn.execute("SELECT mode FROM listen_policy WHERE id=1").fetchone()
+    return row["mode"] if row is not None else "旁证"
+
+
+def set_listen_mode(conn, mode: str) -> dict:
+    if mode not in LISTEN_MODES:
+        raise HTTPException(400, f"核读听法只许 {'/'.join(LISTEN_MODES)}")
+    ts = now_iso()
+    row = conn.execute("SELECT id FROM listen_policy WHERE id=1").fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO listen_policy(id, mode, updated_at) VALUES (1, ?, ?)",
+            (mode, ts),
+        )
+    else:
+        conn.execute(
+            "UPDATE listen_policy SET mode=?, updated_at=? WHERE id=1",
+            (mode, ts),
+        )
+    return {"mode": mode, "updated_at": ts}
+
+
+def latest_verdict_proj(conn, media_id: int, lba: int):
+    """取该逻辑号最新一条「核读判定」投影（册面/读回）。
+
+    写入时追加的 kind='映射'/'半截' 指针行不是核读 verdict，不得据此翻绿/翻红。
+    """
+    return conn.execute(
+        "SELECT * FROM verify_proj WHERE media_id=? AND ref_id=? "
+        "AND kind IN ('册面','读回') ORDER BY id DESC LIMIT 1",
+        (media_id, lba),
+    ).fetchone()
+
+
+def listen_gate(conn, media, mapped, block, lba: int, payload: str):
+    """核读与写入的协同锁。
+
+    听法=旁证（出厂默认）：核读投影只作旁证，直接放行，成败全凭映射/盘面裁决。
+    听法=拒绝：该逻辑号最新核读投影判红（失败/未就绪）时，在任何映射/盘面改动前
+    阻断本笔；拒写痕迹（io_log + 迁迹）独立落账，回执同时携带投影依据与映射快照，
+    不允许只甩一句「核读失败」。无红投影（从未刷新/判绿/未知）时不阻断。
+    返回拒绝回执 dict；放行返回 None。
+    """
+    mode = get_listen_mode(conn)
+    if mode != "拒绝":
+        return None
+    proj = latest_verdict_proj(conn, media["id"], lba)
+    if proj is None:
+        return None
+    verdict = classify_projection_text(proj["projection"])
+    if verdict not in RED_VERDICTS:
+        return None
+    map_snapshot = {
+        "media_id": media["id"],
+        "lba": lba,
+        "map_phys": mapped["phys_no"],
+        "generation": mapped["generation"],
+        "align": mapped["align"],
+        "block_kind": block["kind"] if block is not None else None,
+        "block_payload": block["payload"] if block is not None else "",
+    }
+    _log(
+        conn, media["id"], "写", lba, mapped["phys_no"], payload,
+        f"核读拒绝·{verdict}",
+    )
+    _trail(
+        conn, media["id"], "核读拒写", lba, mapped["phys_no"], None,
+        f"投影{verdict}行#{proj['id']}「{proj['projection']}」；"
+        f"映射快照 逻{lba}→物{mapped['phys_no']} 第{mapped['generation']}代 {mapped['align']}"
+        f"/{map_snapshot['block_kind']}；本笔未改映射、未触盘面",
+    )
+    # 拒写留痕必须随 409 回执持久化：先提交，外层 db() 异常回滚不会撤掉已提交行。
+    conn.commit()
+    return {
+        "听法": mode,
+        "裁决": "拒写",
+        "回执成败": "失败",
+        "核读判定": verdict,
+        "投影依据": {
+            "id": proj["id"],
+            "kind": proj["kind"],
+            "文案": proj["projection"],
+            "at": proj["at"],
+        },
+        "映射快照": map_snapshot,
+        "理由": (
+            f"听拒绝口径：逻辑号{lba}最新核读投影为{verdict}（行#{proj['id']}），"
+            f"写入在改动前被核读阻断；映射仍指物{mapped['phys_no']}第{mapped['generation']}代"
+            f" {mapped['align']}，本笔映射物理号/代次与盘面字节保持写前。"
+        ),
+    }
+
+
 def _queue_erase(conn, media_id: int, phys_no: int) -> None:
     rules = rules_one(conn)
     if rules["scrub"] == "立刻擦":
@@ -167,7 +308,7 @@ def read_lba(conn, lba: int, soft: bool = False) -> dict:
     return read_view(conn, lba)
 
 
-def write_lba(conn, lba: int, payload: str, cut: bool) -> dict:
+def write_lba(conn, lba: int, payload: str, cut: bool, enforce_gate: bool = True) -> dict:
     media = media_one(conn)
     if media["frozen"] == "是" and not cut:
         mapped = map_of(conn, media["id"], lba)
@@ -180,6 +321,10 @@ def write_lba(conn, lba: int, payload: str, cut: bool) -> dict:
     block = block_at(conn, media["id"], mapped["phys_no"])
     if block is None:
         raise HTTPException(404, "映射指向的物理块不在")
+    if enforce_gate:
+        rejection = listen_gate(conn, media, mapped, block, lba, payload)
+        if rejection is not None:
+            raise HTTPException(status_code=409, detail=rejection)
     rules = rules_one(conn)
     wear_force = block["wear"] >= rules["wear_limit"] and block["kind"] == "在用"
     need_move = cut or block["kind"] == "已坏" or wear_force
@@ -221,6 +366,7 @@ def write_lba(conn, lba: int, payload: str, cut: bool) -> dict:
             _proj(conn, media["id"], "半截", lba, f"物{old_phys}有字节·物{spare['phys_no']}空")
             if block["kind"] in ("在用", "残留", "已坏"):
                 _queue_erase(conn, media["id"], old_phys)
+            adjudication = "半截"
         else:
             conn.execute(
                 "UPDATE blocks SET kind='在用', payload=?, wear=wear+1, soft_hits=0 WHERE id=?",
@@ -239,6 +385,7 @@ def write_lba(conn, lba: int, payload: str, cut: bool) -> dict:
             _log(conn, media["id"], "写", lba, spare["phys_no"], payload, why)
             _trail(conn, media["id"], why, lba, old_phys, spare["phys_no"], payload)
             _proj(conn, media["id"], "映射", lba, f"逻{lba}→物{spare['phys_no']}")
+            adjudication = why
     else:
         conn.execute(
             "UPDATE blocks SET kind='在用', payload=?, wear=wear+1 WHERE id=?",
@@ -246,17 +393,22 @@ def write_lba(conn, lba: int, payload: str, cut: bool) -> dict:
         )
         conn.execute("UPDATE map_rows SET align='对齐' WHERE id=?", (mapped["id"],))
         _log(conn, media["id"], "写", lba, block["phys_no"], payload, "直写")
-    return read_view(conn, lba)
+        adjudication = "直写"
+    view = read_view(conn, lba)
+    return {
+        **view,
+        "回执成败": "成功",
+        "裁决": adjudication,
+        "听法": get_listen_mode(conn),
+    }
 
 
 def verify_readback(conn, lba: int) -> dict:
     view = read_lba(conn, lba, soft=False)
     media = media_one(conn)
-    ok = view["align"] == "对齐" and view["payload"] != ""
-    _proj(conn, media["id"], "读回", lba, "通过" if ok else "失败")
-    if not ok and view["align"] == "错位":
-        return {**view, "verify": "失败"}
-    return {**view, "verify": "通过" if ok else "失败"}
+    verdict = verdict_of(view["align"], view["payload"], view["kind"])
+    _proj(conn, media["id"], "读回", lba, verdict)
+    return {**view, "verify": verdict}
 
 
 def mark_bad(conn, phys_no: int) -> dict:
@@ -415,6 +567,8 @@ def refresh_verify(conn) -> list[dict]:
     for row in maps:
         block = block_at(conn, media["id"], row["phys_no"])
         payload = block["payload"] if block else ""
+        kind = block["kind"] if block is not None else None
         note = f"物{row['phys_no']}·{row['align']}·{payload or '空'}"
-        _proj(conn, media["id"], "册面", row["lba"], note)
+        verdict = verdict_of(row["align"], payload, kind)
+        _proj(conn, media["id"], "册面", row["lba"], f"{note}〔{VERDICT_TAG}{verdict}〕")
     return list_verify(conn)

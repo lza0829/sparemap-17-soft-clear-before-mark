@@ -1,0 +1,4 @@
+bags/
+runs/
+__pycache__/
+*.pyc
